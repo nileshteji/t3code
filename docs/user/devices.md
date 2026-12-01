@@ -39,6 +39,8 @@ Use simulators/emulators on another macOS or Linux machine (e.g., a Mac build ho
 2. Run **Test connection** to verify SSH, Node.js 22.12+, npm, and SDK tools (Android on SSH hosts requires full SDK tools + `ffmpeg` for emulators).
 3. First listing installs pinned device helpers on the SSH host.
 
+To use only your SSH devices, leave **Use devices** on and turn off **Local simulators** in **Settings → Devices** for that environment. Turn it back on to discover local devices again.
+
 > Note: Remote simulators cannot reach `localhost` dev servers (like Metro) on your main host without port forwarding or a reachable network address.
 
 ## Simlock hosts (alpha)

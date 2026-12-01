@@ -29,6 +29,7 @@ import { AndroidIcon, AppleIcon } from "../Icons";
 import { Button, InlineButton } from "../ui/button";
 import { Menu, MenuItem, MenuPopup, MenuTrigger } from "../ui/menu";
 import { Popover, PopoverPopup, PopoverTrigger } from "../ui/popover";
+import { Switch } from "../ui/switch";
 import { Spinner } from "../ui/spinner";
 import { toastManager } from "../ui/toast";
 import { incompleteListings } from "../device/DeviceSetup";
@@ -391,7 +392,30 @@ export function DeviceSourcesSettings(props: {
 
   const rows: SourceRow[] = [];
 
+  const localEnabled = members.filter((member) => member.settings?.enableLocalDeviceHost !== false);
   rows.push({
+    actions: members.every((member) => member.state?.supportsLocalDeviceHostToggle) && (
+      <Switch
+        aria-label={gt("Local simulators")}
+        checked={localEnabled.length === members.length}
+        mixed={localEnabled.length > 0 && localEnabled.length < members.length}
+        disabled={
+          disabled ||
+          members.some(
+            (member) => !readEnvironmentScope(member.environmentId, AuthSettingsWriteScope),
+          )
+        }
+        onCheckedChange={(checked) =>
+          void write(
+            members.map(({ environmentId }) => ({
+              environmentId,
+              patch: { enableLocalDeviceHost: checked },
+            })),
+            gt("Device settings not saved on all environments"),
+          )
+        }
+      />
+    ),
     key: "local",
     shared: false,
     title: gt("Local simulators"),
@@ -407,7 +431,7 @@ export function DeviceSourcesSettings(props: {
       return {
         environmentId: member.environmentId,
         label: member.label,
-        added: true,
+        added: member.settings?.enableLocalDeviceHost !== false,
         platforms: local?.platforms,
         status:
           status?.tone === "error"

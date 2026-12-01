@@ -1883,6 +1883,7 @@ it.effect("reconciles SSH host settings without publishing no-op changes", () =>
     // Each change is acknowledged after reconciliation consumed it, so no-ops are observable.
     const changes = yield* Queue.unbounded<{ value: Settings; done: Deferred.Deferred<void> }>();
     const removedFiles: string[] = [];
+    let localStops = 0;
     const localHost: DeviceHost.DeviceHost["Service"] = {
       id: LOCAL_DEVICE_HOST_ID,
       label: "This machine",
@@ -1898,7 +1899,9 @@ it.effect("reconciles SSH host settings without publishing no-op changes", () =>
       current: Effect.succeed(null),
       ensureReady: () => Effect.die("Unexpected device launch"),
       ensureAgentReady: () => Effect.die("Unexpected agent launch"),
-      stop: Effect.void,
+      stop: Effect.sync(() => {
+        localStops++;
+      }),
       stopAgent: Effect.void,
     };
     const service = yield* DeviceService.make.pipe(
@@ -1952,8 +1955,14 @@ it.effect("reconciles SSH host settings without publishing no-op changes", () =>
       ),
       Effect.provide(Layer.mergeAll(ServerConfig.layerTest(baseDir, baseDir), NetService.layer)),
     );
-    const update = Effect.fnUntraced(function* (deviceHosts: ReadonlyArray<SshDeviceHostConfig>) {
-      const value = yield* settings.updateSettings({ deviceHosts: [...deviceHosts] });
+    const update = Effect.fnUntraced(function* (
+      deviceHosts: ReadonlyArray<SshDeviceHostConfig>,
+      enableLocalDeviceHost = true,
+    ) {
+      const value = yield* settings.updateSettings({
+        deviceHosts: [...deviceHosts],
+        enableLocalDeviceHost,
+      });
       const done = yield* Deferred.make<void>();
       yield* Queue.offer(changes, { value, done });
       yield* Deferred.await(done);
@@ -1974,6 +1983,19 @@ it.effect("reconciles SSH host settings without publishing no-op changes", () =>
     expect(yield* update([{ ...host }])).toEqual(added);
 
     yield* service.setHostStatus(host.id, { status: "failed", detail: "stale" });
+    const sshOnly = yield* update([host], false);
+    expect(sshOnly.hosts.map((entry) => entry.id)).toEqual([host.id]);
+    expect(sshOnly.hostStatuses[host.id]?.detail).toBe("stale");
+    expect(localStops).toBe(1);
+    expect(yield* service.retryHost(LOCAL_DEVICE_HOST_ID).pipe(Effect.flip)).toMatchObject({
+      _tag: "DeviceHostUnavailableError",
+    });
+    expect(yield* update([host], false)).toEqual(sshOnly);
+    expect(localStops).toBe(1);
+    const restored = yield* update([host]);
+    expect(restored.hosts.map((entry) => entry.id).sort()).toEqual(
+      [LOCAL_DEVICE_HOST_ID, host.id].sort(),
+    );
     const removed = yield* update([]);
     expect(removed.hosts.map((entry) => entry.id)).toEqual([LOCAL_DEVICE_HOST_ID]);
     expect(removed.hostStatuses[host.id]).toBeUndefined();

@@ -350,6 +350,7 @@ export const makeWithHosts = Effect.fn("DeviceService.makeWithHosts")(function* 
       supportsToolUpdate: installTool !== undefined,
       supportsToolInspection: true,
       supportsEasHosts: true,
+      supportsLocalDeviceHostToggle: true,
       supportsSimlockHosts: true,
       hosts: initialHosts,
       hostStatus: initialSettings.enabled ? "idle" : "disabled",
@@ -613,6 +614,7 @@ export const makeWithHosts = Effect.fn("DeviceService.makeWithHosts")(function* 
     const before = new Set((yield* SynchronizedRef.get(stateRef)).state.sessions.map(sessionKey));
     const { devices, detail, androidDiscoveryIncomplete, incompletePlatforms } =
       yield* fetchDevices(ready);
+    const inventory = publishedHosts;
     const hostSummaries = yield* Effect.forEach(hosts.values(), (host) => host.summary);
     return yield* lifecycleLock.withPermit(
       Effect.gen(function* () {
@@ -623,7 +625,7 @@ export const makeWithHosts = Effect.fn("DeviceService.makeWithHosts")(function* 
         else discoveryDetails.delete(ready.hostId);
         return yield* publish((state) => ({
           ...state,
-          hosts: hostSummaries,
+          hosts: inventory === publishedHosts ? hostSummaries : state.hosts,
           ...(ready.hostId === LOCAL_DEVICE_HOST_ID ? { hostStatusDetail: detail } : {}),
           devices: [
             ...state.devices.filter(
@@ -775,7 +777,12 @@ export const makeWithHosts = Effect.fn("DeviceService.makeWithHosts")(function* 
           }));
         }),
       );
-      if (nextEnabled && nextAgentAccess && input.agentAccessEnabled === true) {
+      if (
+        nextEnabled &&
+        nextAgentAccess &&
+        input.agentAccessEnabled === true &&
+        hosts.has(LOCAL_DEVICE_HOST_ID)
+      ) {
         yield* agentReadinessIfSupported();
       }
       return yield* list;
@@ -1191,6 +1198,7 @@ export const makeWithHosts = Effect.fn("DeviceService.makeWithHosts")(function* 
       updateTool: Effect.fn("DeviceService.updateTool")(function (tool) {
         return lifecycleLock.withPermit(
           Effect.gen(function* () {
+            yield* resolveHost(LOCAL_DEVICE_HOST_ID);
             if (!installTool)
               return yield* new DeviceOperationError({
                 operation: "update device tool",
@@ -1335,6 +1343,13 @@ export const makeWithHosts = Effect.fn("DeviceService.makeWithHosts")(function* 
       yield* publish((state) => ({
         ...state,
         hosts: summaries,
+        ...(!hosts.has(LOCAL_DEVICE_HOST_ID) && publishedHosts.has(LOCAL_DEVICE_HOST_ID)
+          ? {
+              hostStatus: state.hostStatus === "disabled" ? "disabled" : "idle",
+              hostStatusDetail: undefined,
+            }
+          : {}),
+        bootingDevices: state.bootingDevices?.filter((device) => unchanged(device.hostId)),
         hostStatuses: Object.fromEntries(
           Object.entries(state.hostStatuses).filter(([id]) => unchanged(id)),
         ),
@@ -1357,9 +1372,7 @@ export const make = Effect.gen(function* () {
   const settings = yield* ServerSettings.ServerSettingsService;
   const secrets = yield* SecretResolver.SecretResolver;
   const scope = yield* Scope.Scope;
-  const hosts = new Map<DeviceHostId, DeviceHost.DeviceHost["Service"]>([
-    [localHost.id, localHost],
-  ]);
+  const hosts = new Map<DeviceHostId, DeviceHost.DeviceHost["Service"]>();
   const digest = yield* Digest.Digest;
   const configPath = (hostId: DeviceHostId, deviceId?: DeviceId) =>
     agentDeviceConfigPath(config.stateDir, hostId, path, deviceId).pipe(
@@ -1483,6 +1496,14 @@ export const make = Effect.gen(function* () {
     (host) =>
       Effect.gen(function* () {
         if (yield* isLocalSshDeviceHost(host).pipe(Effect.provide(localTargetContext))) {
+          if (!hosts.has(localHost.id))
+            return yield* new DeviceHost.DeviceHostError({
+              hostId: host.id,
+              step: "probing host",
+              cause: new Error(
+                "This target resolves to this machine and local simulators are disabled.",
+              ),
+            });
           return yield* localHost.summary;
         }
         return yield* SshDeviceHost.probe(host).pipe(Effect.provide(probeContext));
@@ -1556,11 +1577,12 @@ export const make = Effect.gen(function* () {
       : JSON.stringify(current) === JSON.stringify(previous);
   const reconcile = Effect.fn("DeviceService.reconcile")(function* (
     configuredHosts: ReadonlyArray<DeviceHostConfig>,
+    enableLocalDeviceHost: boolean,
   ) {
     const next = yield* remoteSshDeviceHosts(configuredHosts).pipe(
       Effect.provide(localTargetContext),
     );
-    const removed = yield* service.withLifecycleLock(
+    const { removed, localRemoved } = yield* service.withLifecycleLock(
       Effect.gen(function* () {
         const removed: Array<{ id: string; scope: Scope.Closeable }> = [];
         for (const [id, previous] of configured) {
@@ -1569,10 +1591,16 @@ export const make = Effect.gen(function* () {
           configured.delete(id);
           removed.push({ id, scope: previous.scope });
         }
-        if (removed.length > 0) yield* service.refreshHosts;
-        return removed;
+        const localChanged = hosts.has(localHost.id) !== enableLocalDeviceHost;
+        if (localChanged) {
+          if (enableLocalDeviceHost) hosts.set(localHost.id, localHost);
+          else hosts.delete(localHost.id);
+        }
+        if (removed.length > 0 || localChanged) yield* service.refreshHosts;
+        return { removed, localRemoved: localChanged && !enableLocalDeviceHost };
       }),
     );
+    if (localRemoved) yield* localHost.stop;
     // Stop old writers before deleting config files or publishing replacements, without blocking healthy hosts.
     yield* Effect.forEach(
       removed,
@@ -1665,9 +1693,10 @@ export const make = Effect.gen(function* () {
     }
     return hosts;
   };
-  yield* reconcile(configuredHosts(yield* settings.getSettings));
+  const initial = yield* settings.getSettings;
+  yield* reconcile(configuredHosts(initial), initial.enableLocalDeviceHost);
   yield* changes.pipe(
-    Stream.runForEach((value) => reconcile(configuredHosts(value))),
+    Stream.runForEach((value) => reconcile(configuredHosts(value), value.enableLocalDeviceHost)),
     Effect.forkIn(scope),
   );
   yield* Effect.addFinalizer(() =>
